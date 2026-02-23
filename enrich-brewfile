@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+#
+# Enrich a Brewfile with short descriptions for formulae, casks, taps.
+# Reads from a Brewfile and writes to a different file or stdout.
+# Requires: curl, jq
+
+set -o pipefail
+
+readonly FORMULA_API_BASE="https://formulae.brew.sh/api/formula"
+readonly CASK_API_BASE="https://formulae.brew.sh/api/cask"
+readonly GITHUB_API_BASE="https://api.github.com/repos"
+
+usage() {
+  echo "Brewfile enricher — add short descriptions to formulae, casks, and taps." >&2
+  echo "" >&2
+  echo "Usage: ${0##*/} [OPTIONS] [BREWFILE]" >&2
+  echo "  -o FILE   Write enriched output to FILE (default: stdout)" >&2
+  echo "  -h       Show this help" >&2
+  echo "  BREWFILE Input file (default: Brewfile)" >&2
+  echo "" >&2
+  echo "Examples:" >&2
+  echo "  ${0##*/}                    # Enrich ./Brewfile, print to stdout" >&2
+  echo "  ${0##*/} -o Brewfile.new    # Write to Brewfile.new" >&2
+  echo "  ${0##*/} my.Brewfile -o out  # Enrich my.Brewfile, write to out" >&2
+}
+
+# Fetch formula description from formulae.brew.sh API.
+fetch_formula_desc() {
+  local name="$1"
+  local url="${FORMULA_API_BASE}/${name}.json"
+  local desc
+  desc=$(curl -sSf --connect-timeout 5 --max-time 10 -- "${url}" 2>/dev/null | jq -r '.desc // empty' 2>/dev/null)
+  if [[ -n "${desc}" ]]; then
+    echo "${desc}"
+  else
+    echo "${name} (no description found)"
+  fi
+}
+
+# Fetch cask description from formulae.brew.sh API.
+fetch_cask_desc() {
+  local name="$1"
+  local url="${CASK_API_BASE}/${name}.json"
+  local desc
+  desc=$(curl -sSf --connect-timeout 5 --max-time 10 -- "${url}" 2>/dev/null | jq -r '.desc // empty' 2>/dev/null)
+  if [[ -n "${desc}" ]]; then
+    echo "${desc}"
+  else
+    echo "${name} (no description found)"
+  fi
+}
+
+# Fetch tap description from GitHub API (repo description).
+fetch_tap_desc() {
+  local user_repo="$1"
+  local url="${GITHUB_API_BASE}/${user_repo}"
+  local desc
+  desc=$(curl -sSf --connect-timeout 5 --max-time 10 -- "${url}" 2>/dev/null | jq -r '.description // empty' 2>/dev/null)
+  if [[ -n "${desc}" ]]; then
+    echo "${desc}"
+  else
+    echo "${user_repo} tap"
+  fi
+}
+
+# Output: write a line to the configured output (file or stdout).
+out() {
+  if [[ -n "${OUTPUT_FILE:-}" ]]; then
+    printf '%s\n' "$1" >> "${OUTPUT_FILE}"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+main() {
+  local input_file="Brewfile"
+  OUTPUT_FILE=""
+  local args=()
+
+  # Parse -h and -o in any order; first non-option is the input file
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h) usage; exit 0 ;;
+      -o)
+        if [[ $# -lt 2 ]]; then
+          echo "Error: -o requires an argument" >&2
+          usage
+          exit 1
+        fi
+        OUTPUT_FILE="$2"
+        shift 2
+        continue
+        ;;
+      -*)
+        echo "Error: unknown option $1" >&2
+        usage
+        exit 1
+        ;;
+      *)
+        args+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [[ ${#args[@]} -gt 0 ]]; then
+    input_file="${args[0]}"
+  fi
+
+  echo "Brewfile enricher — adding descriptions to formulae, casks, taps. Use -h for examples." >&2
+
+  if [[ -n "${OUTPUT_FILE}" ]]; then
+    if [[ "$(cd -P "$(dirname "${OUTPUT_FILE}")" && pwd)/$(basename "${OUTPUT_FILE}")" == "$(cd -P "$(dirname "${input_file}")" && pwd)/$(basename "${input_file}")" ]]; then
+      echo "Error: output file must differ from input file" >&2
+      exit 1
+    fi
+    : > "${OUTPUT_FILE}" || { echo "Error: cannot write to ${OUTPUT_FILE}" >&2; exit 1; }
+  fi
+
+  if [[ ! -f "${input_file}" ]]; then
+    echo "Error: ${input_file}: no such file" >&2
+    echo "Use -h for usage or specify a path to a Brewfile." >&2
+    exit 1
+  fi
+  if [[ ! -r "${input_file}" ]]; then
+    echo "Error: cannot read ${input_file}" >&2
+    echo "Use -h for usage." >&2
+    exit 1
+  fi
+
+  if [[ -n "${OUTPUT_FILE}" ]]; then
+    # Two-pass mode: read into arrays, fetch in parallel, then output
+    local LINE_ARR=()
+    local KIND_ARR=()
+    local NAME_ARR=()
+    local idx=0
+    local line
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      LINE_ARR[idx]="${line}"
+      if [[ "${line}" =~ ^[[:space:]]*$ ]]; then
+        KIND_ARR[idx]="passthrough"
+        NAME_ARR[idx]=""
+      elif [[ "${line}" =~ ^[[:space:]]*# ]]; then
+        KIND_ARR[idx]="passthrough"
+        NAME_ARR[idx]=""
+      elif [[ "${line}" =~ ^[[:space:]]*brew[[:space:]]+\"([^\"]+)\"[[:space:]]* ]]; then
+        KIND_ARR[idx]="brew"
+        NAME_ARR[idx]="${BASH_REMATCH[1]}"
+      elif [[ "${line}" =~ ^[[:space:]]*cask[[:space:]]+\"([^\"]+)\"[[:space:]]* ]]; then
+        KIND_ARR[idx]="cask"
+        NAME_ARR[idx]="${BASH_REMATCH[1]}"
+      elif [[ "${line}" =~ ^[[:space:]]*tap[[:space:]]+\"([^\"]+)\"[[:space:]]* ]]; then
+        KIND_ARR[idx]="tap"
+        NAME_ARR[idx]="${BASH_REMATCH[1]}"
+      elif [[ "${line}" =~ ^[[:space:]]*([a-zA-Z_][a-zA-Z0-9_]*)[[:space:]] ]]; then
+        KIND_ARR[idx]="other"
+        NAME_ARR[idx]="${BASH_REMATCH[1]}"
+      else
+        KIND_ARR[idx]="passthrough"
+        NAME_ARR[idx]=""
+      fi
+      idx=$((idx + 1))
+    done < "${input_file}"
+
+    local cache_dir
+    cache_dir=$(mktemp -d -t brewfile-enricher.XXXXXX) || { echo "Error: mktemp failed" >&2; exit 1; }
+    trap 'rm -rf "${cache_dir}"' EXIT
+
+    local total=0
+    local i=0
+    while [[ $i -lt $idx ]]; do
+      case "${KIND_ARR[$i]}" in
+        brew|cask|tap) total=$((total + 1)) ;;
+      esac
+      i=$((i + 1))
+    done
+
+    if [[ $total -gt 0 ]]; then
+      printf "Fetching %d description(s)..." "$total" >&2
+      local pids=()
+      i=0
+      while [[ $i -lt $idx ]]; do
+        case "${KIND_ARR[$i]}" in
+          brew) ( fetch_formula_desc "${NAME_ARR[$i]}" > "${cache_dir}/${i}" ) & pids=("${pids[@]}" $!) ;;
+          cask) ( fetch_cask_desc "${NAME_ARR[$i]}" > "${cache_dir}/${i}" ) & pids=("${pids[@]}" $!) ;;
+          tap)  ( fetch_tap_desc "${NAME_ARR[$i]}" > "${cache_dir}/${i}" ) & pids=("${pids[@]}" $!) ;;
+        esac
+        i=$((i + 1))
+      done
+      local count=0
+      for pid in "${pids[@]}"; do
+        wait "$pid" 2>/dev/null || true
+        count=$((count + 1))
+        printf "\rFetching... %d/%d" "$count" "$total" >&2
+      done
+      echo "" >&2
+    fi
+
+    i=0
+    while [[ $i -lt $idx ]]; do
+      line="${LINE_ARR[$i]}"
+      case "${KIND_ARR[$i]}" in
+        passthrough) out "${line}" ;;
+        brew|cask|tap)
+          if [[ -f "${cache_dir}/${i}" ]]; then
+            local desc
+            read -r desc < "${cache_dir}/${i}" 2>/dev/null || desc=""
+            out "# ${desc:-${NAME_ARR[$i]} (no description found)}"
+          else
+            out "# ${NAME_ARR[$i]} (no description found)"
+          fi
+          out "${line}"
+          out ""
+          ;;
+        other)
+          out "# ${NAME_ARR[$i]} entry"
+          out "${line}"
+          out ""
+          ;;
+        *) out "${line}" ;;
+      esac
+      i=$((i + 1))
+    done
+  else
+    # Single-pass mode: stdout (no parallel, no progress)
+    local line
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      if [[ "${line}" =~ ^[[:space:]]*$ ]]; then
+        out "${line}"
+        continue
+      fi
+      if [[ "${line}" =~ ^[[:space:]]*# ]]; then
+        out "${line}"
+        continue
+      fi
+      if [[ "${line}" =~ ^[[:space:]]*brew[[:space:]]+\"([^\"]+)\"[[:space:]]* ]]; then
+        local name="${BASH_REMATCH[1]}"
+        local desc
+        desc=$(fetch_formula_desc "${name}")
+        out "# ${desc}"
+        out "${line}"
+        out ""
+        continue
+      fi
+      if [[ "${line}" =~ ^[[:space:]]*cask[[:space:]]+\"([^\"]+)\"[[:space:]]* ]]; then
+        local name="${BASH_REMATCH[1]}"
+        local desc
+        desc=$(fetch_cask_desc "${name}")
+        out "# ${desc}"
+        out "${line}"
+        out ""
+        continue
+      fi
+      if [[ "${line}" =~ ^[[:space:]]*tap[[:space:]]+\"([^\"]+)\"[[:space:]]* ]]; then
+        local user_repo="${BASH_REMATCH[1]}"
+        local desc
+        desc=$(fetch_tap_desc "${user_repo}")
+        out "# ${desc}"
+        out "${line}"
+        out ""
+        continue
+      fi
+      if [[ "${line}" =~ ^[[:space:]]*([a-zA-Z_][a-zA-Z0-9_]*)[[:space:]] ]]; then
+        local directive="${BASH_REMATCH[1]}"
+        out "# ${directive} entry"
+        out "${line}"
+        out ""
+        continue
+      fi
+      out "${line}"
+    done < "${input_file}"
+  fi
+}
+
+main "$@"

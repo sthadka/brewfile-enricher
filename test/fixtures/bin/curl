@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Mock curl for tests: map URLs to fixture JSON files.
+# Usage: same as curl; last argument is the URL.
+
+set -e
+URL=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--" ]]; then
+    shift
+    if [[ $# -gt 0 ]]; then URL="$1"; fi
+    break
+  fi
+  # Also accept a single URL argument (no --)
+  if [[ "$1" =~ ^https?:// ]]; then
+    URL="$1"
+  fi
+  shift
+done
+
+# Resolve fixtures dir: use env if set, else relative to this script
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+FIXTURES_DIR="${BATS_FIXTURES_DIR:-${SCRIPT_DIR}/../fixtures}"
+
+if [[ -z "${URL}" ]]; then
+  echo "Mock curl: no URL found" >&2
+  exit 1
+fi
+
+if [[ "${URL}" =~ formulae\.brew\.sh/api/formula/([^/]+)\.json ]]; then
+  name="${BASH_REMATCH[1]}"
+  if [[ -f "${FIXTURES_DIR}/formula/${name}.json" ]]; then
+    cat "${FIXTURES_DIR}/formula/${name}.json"
+    exit 0
+  fi
+fi
+
+if [[ "${URL}" =~ formulae\.brew\.sh/api/cask/([^/]+)\.json ]]; then
+  name="${BASH_REMATCH[1]}"
+  if [[ -f "${FIXTURES_DIR}/cask/${name}.json" ]]; then
+    cat "${FIXTURES_DIR}/cask/${name}.json"
+    exit 0
+  fi
+fi
+
+if [[ "${URL}" =~ api\.github\.com/repos/([^/]+)/([^/]+) ]]; then
+  user="${BASH_REMATCH[1]}"
+  repo="${BASH_REMATCH[2]}"
+  if [[ -f "${FIXTURES_DIR}/github/${user}/${repo}.json" ]]; then
+    cat "${FIXTURES_DIR}/github/${user}/${repo}.json"
+    exit 0
+  fi
+fi
+
+# Unknown URL: fail like a 404
+exit 1
