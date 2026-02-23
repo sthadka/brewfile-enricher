@@ -107,8 +107,6 @@ main() {
     input_file="${args[0]}"
   fi
 
-  echo "Brewfile enricher — adding descriptions to formulae, casks, taps. Use -h for examples." >&2
-
   if [[ -n "${OUTPUT_FILE}" ]]; then
     if [[ "$(cd -P "$(dirname "${OUTPUT_FILE}")" && pwd)/$(basename "${OUTPUT_FILE}")" == "$(cd -P "$(dirname "${input_file}")" && pwd)/$(basename "${input_file}")" ]]; then
       echo "Error: output file must differ from input file" >&2
@@ -176,7 +174,6 @@ main() {
     done
 
     if [[ $total -gt 0 ]]; then
-      printf "Fetching %d description(s)..." "$total" >&2
       local pids=()
       i=0
       while [[ $i -lt $idx ]]; do
@@ -191,7 +188,7 @@ main() {
       for pid in "${pids[@]}"; do
         wait "$pid" 2>/dev/null || true
         count=$((count + 1))
-        printf "\rFetching... %d/%d" "$count" "$total" >&2
+        printf "\r\033[KFetching... %d/%d" "$count" "$total" >&2
       done
       echo "" >&2
     fi
